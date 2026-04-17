@@ -38,6 +38,7 @@ You can either:
 
 - paste the token into the app UI, or
 - set `HF_TOKEN` in your environment before launching
+[This might turn the processing time 3 or 4 times than the normal]
 
 ## Run
 
