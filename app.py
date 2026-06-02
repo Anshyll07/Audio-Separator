@@ -387,6 +387,7 @@ def _build_failure_summary(run_dir: Path, warnings: Iterable[str]) -> str:
 
 def process_audio(
     audio_file: str | None,
+    video_file: str | None,
     demucs_model: str,
     run_source_separation: bool,
     run_speaker_diarization: bool,
@@ -395,18 +396,34 @@ def process_audio(
     min_segment_length: float,
     prop_decrease: float,
 ):
-    if not audio_file:
-        raise gr.Error("Upload an audio file first.")
+    if not audio_file and not video_file:
+        raise gr.Error("Upload an audio or video file first.")
 
-    run_id = f"{_safe_stem(Path(audio_file).stem)}_{uuid.uuid4().hex[:8]}"
+    input_file = video_file if video_file else audio_file
+    original_path = Path(input_file)
+    run_id = f"{_safe_stem(original_path.stem)}_{uuid.uuid4().hex[:8]}"
     run_dir = OUTPUT_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    uploaded_copy = _copy_uploaded_file(audio_file, run_dir)
-
     steps: list[str] = []
     warnings: list[str] = []
-    assets: list[GeneratedAsset] = [GeneratedAsset(label="Original upload", path=uploaded_copy)]
+    assets: list[GeneratedAsset] = []
+
+    if video_file:
+        uploaded_copy = run_dir / f"{original_path.stem}.wav"
+        try:
+            _run_command([
+                "ffmpeg", "-i", str(original_path), 
+                "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", "-y", 
+                str(uploaded_copy)
+            ])
+            assets.append(GeneratedAsset(label="Extracted audio from video", path=uploaded_copy))
+            steps.append("Extracted audio from video")
+        except Exception as exc:
+            raise gr.Error(f"Failed to extract audio from video: {exc}")
+    else:
+        uploaded_copy = _copy_uploaded_file(input_file, run_dir)
+        assets.append(GeneratedAsset(label="Original upload", path=uploaded_copy))
 
     # Each processing path is optional on purpose. If one model is missing,
     # the app still returns anything that did succeed instead of failing hard.
@@ -443,11 +460,12 @@ def process_audio(
 
     if len(assets) == 1:
         summary = _build_failure_summary(run_dir, warnings)
-        return summary, []
+        return summary, [], []
 
     downloadable_files = [str(asset.path) for asset in assets]
     summary = _build_summary(run_dir, steps or ["No optional processing step succeeded."], warnings, assets)
-    return summary, downloadable_files
+    audio_list = [{"label": asset.label, "path": str(asset.path)} for asset in assets if str(asset.path).lower().endswith(".wav")]
+    return summary, downloadable_files, audio_list
 
 
 def build_demo() -> gr.Blocks:
@@ -466,8 +484,8 @@ def build_demo() -> gr.Blocks:
     guide = """
     ## What each option means
 
-    **Upload audio**
-    Add the song, podcast, interview, or recording you want to split.
+    **Upload audio or video**
+    Add the song, podcast, interview, or video recording you want to split. If you upload a video, the audio will be automatically extracted.
 
     **Separation model**
     This controls how Demucs separates music parts.
@@ -475,7 +493,7 @@ def build_demo() -> gr.Blocks:
     - `mdx_extra_q`: fastest and lightest. Good when you want quicker results.
     - `htdemucs`: balanced option. Better for most people and the default choice.
     - `htdemucs_ft`: slowest and heaviest. Usually the best quality when you want the strongest separation.
-    - `htdemucs_6s`: adds extra `guitar` and `piano` stems on top of the usual stems.
+    - `htdemucs_6s`: adds extra `guitar` and `piano` stems on top of the usual stems. `[Default Selected]`
 
     **Separate music stems**
     Creates files such as vocals, drums, bass, other, and also a combined `background music only` file with vocals removed.
@@ -524,9 +542,10 @@ def build_demo() -> gr.Blocks:
         with gr.Row():
             with gr.Column(scale=2):
                 audio_input = gr.Audio(type="filepath", sources=["upload"], label="Upload audio")
+                video_input = gr.Video(sources=["upload"], label="Or upload video (MP4)", include_audio=True)
                 demucs_model = gr.Dropdown(
                     choices=["htdemucs", "htdemucs_ft", "htdemucs_6s", "mdx_extra_q"],
-                    value="htdemucs",
+                    value="htdemucs_6s",
                     label="Source separation model",
                     info="Choose speed vs quality: mdx_extra_q = good and fast, htdemucs = better balanced, htdemucs_ft = best quality but slower, htdemucs_6s = adds guitar and piano stems.",
                 )
@@ -537,12 +556,12 @@ def build_demo() -> gr.Blocks:
                         info="Splits the audio into stems like vocals, drums, bass, other, and background-music-only.",
                     )
                     run_speaker_diarization = gr.Checkbox(
-                        value=False,
+                        value=True,
                         label="Separate speakers",
                         info="Splits different human speakers into separate files. Needs a Hugging Face token.",
                     )
                     run_noise_estimation = gr.Checkbox(
-                        value=False,
+                        value=True,
                         label="Estimate background noise",
                         info="Creates a denoised version and a separate noise-only estimate.",
                     )
@@ -572,11 +591,21 @@ def build_demo() -> gr.Blocks:
             with gr.Column(scale=3):
                 summary = gr.Markdown(label="Summary")
                 downloads = gr.File(label="Generated files", file_count="multiple")
+                
+                audio_players_state = gr.State([])
+                
+                @gr.render(inputs=audio_players_state)
+                def render_audio_players(audio_list):
+                    if audio_list:
+                        gr.Markdown("### Listen to Generated Audio")
+                        for audio_info in audio_list:
+                            gr.Audio(value=audio_info["path"], label=audio_info["label"])
 
         run_button.click(
             fn=process_audio,
             inputs=[
                 audio_input,
+                video_input,
                 demucs_model,
                 run_source_separation,
                 run_speaker_diarization,
@@ -585,7 +614,7 @@ def build_demo() -> gr.Blocks:
                 min_segment_length,
                 prop_decrease,
             ],
-            outputs=[summary, downloads],
+            outputs=[summary, downloads, audio_players_state],
         )
 
     return demo
